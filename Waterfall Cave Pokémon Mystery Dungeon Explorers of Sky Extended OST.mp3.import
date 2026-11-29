@@ -1,0 +1,19 @@
+[remap]
+
+importer="mp3"
+type="AudioStreamMP3"
+uid="uid://tk2h3n3bn5ml"
+path="res://.godot/imported/Waterfall Cave Pokémon Mystery Dungeon Explorers of Sky Extended OST.mp3-df41c4261829de77e6aa8cfbbc99a969.mp3str"
+
+[deps]
+
+source_file="res://Waterfall Cave Pokémon Mystery Dungeon Explorers of Sky Extended OST.mp3"
+dest_files=["res://.godot/imported/Waterfall Cave Pokémon Mystery Dungeon Explorers of Sky Extended OST.mp3-df41c4261829de77e6aa8cfbbc99a969.mp3str"]
+
+[params]
+
+loop=false
+loop_offset=0
+bpm=0
+beat_count=0
+bar_beats=4

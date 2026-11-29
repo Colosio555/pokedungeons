@@ -66,6 +66,7 @@ const ATTACK_RECTS: Array[Rect2i] = [
 
 var player: CharacterBody2D
 var player_sprite: AnimatedSprite2D
+var world_root: Node2D
 var frames: SpriteFrames
 var geodude_frames: SpriteFrames
 var animation_name := "idle"
@@ -98,6 +99,11 @@ var revive_panel: ColorRect
 var revive_prompt: Label
 var revive_button: Button
 var max_revive_button: Button
+var background_music_player: AudioStreamPlayer
+var full_health_sound_player: AudioStreamPlayer
+var level_up_sound_player: AudioStreamPlayer
+var room_door_sound_player: AudioStreamPlayer
+var electric_sound_player: AudioStreamPlayer
 var player_health := PLAYER_MAX_HEALTH
 var experience := 0
 var experience_to_next_level := EXPERIENCE_PER_LEVEL
@@ -116,11 +122,19 @@ var last_move_direction := Vector2.RIGHT
 var player_is_dead := false
 var spawned_obstacle_positions: Array[Vector2] = []
 var current_room_index := 0
+var room_transitioning := false
 var rng := RandomNumberGenerator.new()
+
+const ROOM_TRANSITION_ZOOM := 1.55
+const ROOM_TRANSITION_SECONDS := 0.22
 
 
 func _ready() -> void:
 	rng.randomize()
+	_setup_audio()
+	world_root = Node2D.new()
+	world_root.name = "World"
+	add_child(world_root)
 	_build_room()
 	_build_player()
 	_build_geodude_frames()
@@ -140,6 +154,9 @@ func _physics_process(delta: float) -> void:
 	if player_is_dead:
 		player.velocity = Vector2.ZERO
 		player.move_and_slide()
+		return
+	if room_transitioning:
+		player.velocity = Vector2.ZERO
 		return
 	player_attack_cooldown = maxf(0.0, player_attack_cooldown - delta)
 	player_attack_timer = maxf(0.0, player_attack_timer - delta)
@@ -261,7 +278,33 @@ func _build_player() -> void:
 	player.add_child(player_sprite)
 	player_sprite.animation = "idle"
 	player_sprite.play()
-	add_child(player)
+	world_root.add_child(player)
+
+
+func _setup_audio() -> void:
+	background_music_player = AudioStreamPlayer.new()
+	background_music_player.name = "BackgroundMusic"
+	var music_stream := load("res://Waterfall Cave Pokémon Mystery Dungeon Explorers of Sky Extended OST.mp3") as AudioStreamMP3
+	if music_stream != null:
+		music_stream.loop = true
+		background_music_player.stream = music_stream
+		background_music_player.volume_db = -10.0
+		add_child(background_music_player)
+		background_music_player.play()
+
+	full_health_sound_player = _make_audio_player("res://healt 100 porcent.mp3", -2.0, "FullHealthSound")
+	level_up_sound_player = _make_audio_player("res://Pokemon Level Up - Sound Effect (HD).mp3", -2.0, "LevelUpSound")
+	room_door_sound_player = _make_audio_player("res://POKEOM DOOR SOUND EFFECT.mp3", -2.0, "RoomDoorSound")
+	electric_sound_player = _make_audio_player("res://Electric SHOCK.mp3", -2.0, "ElectricRaySound")
+
+
+func _make_audio_player(stream_path: String, volume_db: float, player_name: String) -> AudioStreamPlayer:
+	var audio_player := AudioStreamPlayer.new()
+	audio_player.name = player_name
+	audio_player.stream = load(stream_path) as AudioStream
+	audio_player.volume_db = volume_db
+	add_child(audio_player)
+	return audio_player
 
 
 func _build_geodude_frames() -> void:
@@ -499,7 +542,7 @@ func _build_room() -> void:
 	room_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	room_sprite.position = VIEW_SIZE / 2.0
 	room_sprite.z_index = -5
-	add_child(room_sprite)
+	world_root.add_child(room_sprite)
 
 
 func _setup_obstacles() -> void:
@@ -508,21 +551,21 @@ func _setup_obstacles() -> void:
 	obstacle_container = Node2D.new()
 	obstacle_container.name = "RoomObstacles"
 	obstacle_container.z_index = 1
-	add_child(obstacle_container)
+	world_root.add_child(obstacle_container)
 
 
 func _setup_enemy_container() -> void:
 	enemy_container = Node2D.new()
 	enemy_container.name = "Enemies"
 	enemy_container.z_index = 1
-	add_child(enemy_container)
+	world_root.add_child(enemy_container)
 
 
 func _setup_reward_container() -> void:
 	reward_container = Node2D.new()
 	reward_container.name = "RewardPickups"
 	reward_container.z_index = 2
-	add_child(reward_container)
+	world_root.add_child(reward_container)
 
 
 func _spawn_obstacles() -> void:
@@ -838,6 +881,8 @@ func _try_electric_attack() -> void:
 	player_energy -= ELECTRIC_RAY_ENERGY_COST
 	energy_regen_delay = ENERGY_REGEN_DELAY
 	_update_energy_hud()
+	if electric_sound_player:
+		electric_sound_player.play()
 	player_attack_cooldown = 0.72
 	player_attack_timer = 0.36
 	animation_name = "attack"
@@ -865,7 +910,7 @@ func _try_electric_attack() -> void:
 	ray_sprite.z_index = 5
 	bolt.add_child(ray_sprite)
 	bolt.body_entered.connect(_on_electric_ray_hit.bind(bolt))
-	add_child(bolt)
+	world_root.add_child(bolt)
 	var tween := create_tween()
 	tween.tween_property(bolt, "position", bolt.position + direction * 22.0, 0.18)
 	tween.tween_callback(bolt.queue_free)
@@ -922,6 +967,8 @@ func _award_geodude_rewards(drop_position: Vector2) -> void:
 		experience -= experience_to_next_level
 		player_level += 1
 		experience_to_next_level *= 2
+	if player_level > previous_level and level_up_sound_player:
+		level_up_sound_player.play()
 	var reward_text := "+%d XP" % EXPERIENCE_PER_GEODUDE
 	if player_level > previous_level:
 		reward_text += "  NIV.%d" % player_level
@@ -983,12 +1030,10 @@ func _on_reward_pickup_body_entered(body: Node2D, item_type: String, pickup: Nod
 	match item_type:
 		"potion":
 			potions_collected += 1
-			player_health = minf(PLAYER_MAX_HEALTH, player_health + 20.0)
-			_update_health_bars()
+			_restore_player_health(minf(PLAYER_MAX_HEALTH, player_health + 20.0))
 		"max_potion":
 			restore_all_collected += 1
-			player_health = PLAYER_MAX_HEALTH
-			_update_health_bars()
+			_restore_player_health(PLAYER_MAX_HEALTH)
 		"revive": revives += 1
 		"max_revive": max_revives += 1
 	pickup.queue_free()
@@ -1048,7 +1093,7 @@ func _revive_player(use_max: bool) -> void:
 		return
 	if use_max:
 		max_revives -= 1
-		player_health = PLAYER_MAX_HEALTH
+		_restore_player_health(PLAYER_MAX_HEALTH)
 	else:
 		revives -= 1
 		player_health = PLAYER_MAX_HEALTH * 0.5
@@ -1061,6 +1106,14 @@ func _revive_player(use_max: bool) -> void:
 	_show_reward_message("¡Pikachu revivió!")
 	_update_health_bars()
 	_update_inventory_hud()
+
+
+func _restore_player_health(target_health: float) -> void:
+	var was_below_full_health := player_health < PLAYER_MAX_HEALTH
+	player_health = clampf(target_health, 0.0, PLAYER_MAX_HEALTH)
+	if was_below_full_health and player_health >= PLAYER_MAX_HEALTH and full_health_sound_player:
+		full_health_sound_player.play()
+	_update_health_bars()
 
 
 func _restart_game() -> void:
@@ -1082,6 +1135,8 @@ func _restart_game() -> void:
 
 
 func _change_room(exit_direction: String) -> void:
+	if room_transitioning:
+		return
 	var entry_direction := _opposite_direction(exit_direction)
 	var candidates: Array[int] = []
 	for room_index in range(ROOMS.size()):
@@ -1090,16 +1145,57 @@ func _change_room(exit_direction: String) -> void:
 	if candidates.is_empty():
 		push_warning("No hay una sala conectada por la salida: " + exit_direction)
 		return
-	current_room_index = candidates[rng.randi_range(0, candidates.size() - 1)]
+	var next_room_index: int = candidates[rng.randi_range(0, candidates.size() - 1)]
+	room_transitioning = true
+	player.velocity = Vector2.ZERO
+	player_sprite.play("idle")
+	animation_name = "idle"
+	if room_door_sound_player:
+		room_door_sound_player.play()
+	var zoom_scale := Vector2.ONE * ROOM_TRANSITION_ZOOM
+	var focus_position := VIEW_SIZE / 2.0
+	var exit_position := _exit_position(exit_direction)
+	var zoom_position := focus_position - exit_position * ROOM_TRANSITION_ZOOM
+	var zoom_in := create_tween().set_parallel(true)
+	zoom_in.tween_property(world_root, "scale", zoom_scale, ROOM_TRANSITION_SECONDS).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	zoom_in.tween_property(world_root, "position", zoom_position, ROOM_TRANSITION_SECONDS).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	zoom_in.finished.connect(_finish_room_transition.bind(entry_direction, next_room_index), CONNECT_ONE_SHOT)
+
+
+func _finish_room_transition(entry_direction: String, next_room_index: int) -> void:
+	current_room_index = next_room_index
 	_clear_reward_pickups()
 	room_sprite.texture = load(str(ROOMS[current_room_index]["path"]))
 	player.position = _entry_position(entry_direction)
 	player.velocity = Vector2.ZERO
 	_clear_geodudes()
-	call_deferred("_spawn_room_entities")
+	_spawn_room_entities()
 	animation_name = "idle"
 	player_sprite.play("idle")
 	_update_health_bars()
+	_update_inventory_hud()
+	var zoom_scale := Vector2.ONE * ROOM_TRANSITION_ZOOM
+	world_root.scale = zoom_scale
+	world_root.position = VIEW_SIZE / 2.0 - player.position * ROOM_TRANSITION_ZOOM
+	var zoom_out := create_tween().set_parallel(true)
+	zoom_out.tween_property(world_root, "scale", Vector2.ONE, ROOM_TRANSITION_SECONDS).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	zoom_out.tween_property(world_root, "position", Vector2.ZERO, ROOM_TRANSITION_SECONDS).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	zoom_out.finished.connect(_complete_room_transition, CONNECT_ONE_SHOT)
+
+
+func _complete_room_transition() -> void:
+	world_root.scale = Vector2.ONE
+	world_root.position = Vector2.ZERO
+	room_transitioning = false
+
+
+func _exit_position(direction: String) -> Vector2:
+	match direction:
+		"north": return Vector2(DOOR_CENTER_X, 0.0)
+		"south": return Vector2(DOOR_CENTER_X, VIEW_SIZE.y)
+		"west": return Vector2(0.0, DOOR_CENTER_Y)
+		"east": return Vector2(VIEW_SIZE.x, DOOR_CENTER_Y)
+	return VIEW_SIZE / 2.0
 
 
 func _spawn_room_entities() -> void:
