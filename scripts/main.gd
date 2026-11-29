@@ -66,11 +66,26 @@ const ATTACK_RECTS: Array[Rect2i] = [
 	Rect2i(65, 502, 48, 41),
 	Rect2i(112, 502, 48, 41),
 ]
+const FIRE_EFFECT_RECTS: Array[Rect2i] = [
+	Rect2i(53, 532, 49, 59), Rect2i(128, 435, 60, 156),
+	Rect2i(210, 366, 85, 225), Rect2i(307, 276, 80, 316),
+	Rect2i(432, 246, 98, 345),
+]
+const WATER_EFFECT_RECTS: Array[Rect2i] = [
+	Rect2i(217, 248, 81, 77), Rect2i(332, 248, 132, 127),
+	Rect2i(525, 254, 90, 162), Rect2i(676, 279, 64, 118),
+	Rect2i(836, 321, 64, 150),
+]
+const BULBASAUR_BOMB_RECTS: Array[Rect2i] = [
+	Rect2i(180, 189, 77, 72), Rect2i(425, 172, 101, 100),
+	Rect2i(675, 133, 174, 173), Rect2i(924, 89, 270, 258),
+]
 
 var player: CharacterBody2D
 var player_sprite: AnimatedSprite2D
 var world_root: Node2D
 var frames: SpriteFrames
+var selected_sprite_texture: Texture2D
 var geodude_frames: SpriteFrames
 var animation_name := "idle"
 var facing_left := false
@@ -90,6 +105,12 @@ var geodude_health_label: Label
 var geodude_health_fill: ColorRect
 var geodude_health_background: ColorRect
 var pikachu_texture: Texture2D
+var charmader_texture: Texture2D
+var squirtle_texture: Texture2D
+var bulbasaur_texture: Texture2D
+var fire_effect_frames: SpriteFrames
+var water_effect_frames: SpriteFrames
+var bulbasaur_bomb_frames: SpriteFrames
 var game_over_label: Label
 var xp_label: Label
 var potion_count_label: Label
@@ -111,6 +132,13 @@ var map_panel: Panel
 var map_canvas: Control
 var map_title: Label
 var map_legend: Label
+var menu_overlay: ColorRect
+var menu_title: Label
+var menu_subtitle: Label
+var menu_start_button: Button
+var menu_continue_button: Button
+var menu_quit_button: Button
+var starter_select_nodes: Array[Control] = []
 var player_health := PLAYER_MAX_HEALTH
 var experience := 0
 var experience_to_next_level := EXPERIENCE_PER_LEVEL
@@ -132,8 +160,13 @@ var current_room_index := 0
 var current_room_id := "0"
 var next_room_id := 1
 var dungeon_rooms: Dictionary = {}
+var selected_pokemon_id := "pikachu"
+var saved_pokemon_id := "pikachu"
+var has_saved_game := false
+var game_started := false
 var room_transitioning := false
 var map_expanded := false
+var map_visible := false
 var rng := RandomNumberGenerator.new()
 
 const ROOM_TRANSITION_ZOOM := 1.55
@@ -143,6 +176,7 @@ const ROOM_TRANSITION_SECONDS := 0.22
 func _ready() -> void:
 	rng.randomize()
 	_load_dungeon_state()
+	_load_starter_assets()
 	_setup_audio()
 	world_root = Node2D.new()
 	world_root.name = "World"
@@ -158,7 +192,7 @@ func _ready() -> void:
 	_spawn_obstacles()
 	_spawn_geodude()
 	_update_map_panel()
-	_save_dungeon_state()
+	_build_menu()
 
 
 func _load_dungeon_state() -> void:
@@ -187,6 +221,8 @@ func _load_dungeon_state() -> void:
 	dungeon_rooms[current_room_id] = saved_room
 	var progress: Variant = loaded_data.get("player", {})
 	if progress is Dictionary:
+		selected_pokemon_id = str(progress.get("pokemon", "pikachu"))
+		saved_pokemon_id = selected_pokemon_id
 		player_health = clampf(float(progress.get("health", PLAYER_MAX_HEALTH)), 1.0, PLAYER_MAX_HEALTH)
 		player_energy = clampf(float(progress.get("energy", MAX_ENERGY)), 0.0, MAX_ENERGY)
 		player_level = maxi(1, int(progress.get("level", 1)))
@@ -196,6 +232,7 @@ func _load_dungeon_state() -> void:
 		restore_all_collected = maxi(0, int(progress.get("restore_all", 0)))
 		revives = maxi(0, int(progress.get("revives", 0)))
 		max_revives = maxi(0, int(progress.get("max_revives", 0)))
+	has_saved_game = true
 	_ensure_room_connections(current_room_id)
 
 
@@ -215,13 +252,14 @@ func _create_new_dungeon() -> void:
 
 
 func _save_dungeon_state() -> void:
-	if dungeon_rooms.is_empty():
+	if dungeon_rooms.is_empty() or not game_started:
 		return
 	var save_data := {
 		"current_room_id": current_room_id,
 		"next_room_id": next_room_id,
 		"rooms": dungeon_rooms,
 		"player": {
+			"pokemon": selected_pokemon_id,
 			"health": player_health,
 			"energy": player_energy,
 			"level": player_level,
@@ -306,7 +344,30 @@ func _map_position_is_taken(candidate_position: Vector2i) -> bool:
 	return false
 
 
+func _load_starter_assets() -> void:
+	pikachu_texture = load("res://assets/pikachu_sheet.png") as Texture2D
+	charmader_texture = load("res://assets/starters/charmander_sheet.png") as Texture2D
+	squirtle_texture = load("res://assets/starters/squirtle_sheet.png") as Texture2D
+	bulbasaur_texture = load("res://assets/starters/bulbasaur_sheet.png") as Texture2D
+	fire_effect_frames = _make_effect_frames("res://assets/starters/fire_attack.png", FIRE_EFFECT_RECTS)
+	water_effect_frames = _make_effect_frames("res://assets/starters/water_attack.png", WATER_EFFECT_RECTS)
+	bulbasaur_bomb_frames = _make_effect_frames("res://assets/starters/bulbasaur_bomb.png", BULBASAUR_BOMB_RECTS)
+
+
+func _make_effect_frames(texture_path: String, regions: Array[Rect2i]) -> SpriteFrames:
+	var texture := load(texture_path) as Texture2D
+	var effect_frames := SpriteFrames.new()
+	effect_frames.add_animation("effect")
+	effect_frames.set_animation_speed("effect", 10.0)
+	effect_frames.set_animation_loop("effect", false)
+	for region in regions:
+		effect_frames.add_frame("effect", _atlas_texture(texture, region))
+	return effect_frames
+
+
 func _physics_process(delta: float) -> void:
+	if not game_started:
+		return
 	reward_message_timer = maxf(0.0, reward_message_timer - delta)
 	if reward_message_timer == 0.0 and reward_label:
 		reward_label.visible = false
@@ -317,7 +378,7 @@ func _physics_process(delta: float) -> void:
 	if room_transitioning:
 		player.velocity = Vector2.ZERO
 		return
-	if map_expanded:
+	if map_visible:
 		player.velocity = Vector2.ZERO
 		return
 	player_attack_cooldown = maxf(0.0, player_attack_cooldown - delta)
@@ -336,7 +397,7 @@ func _physics_process(delta: float) -> void:
 	if Input.is_action_just_pressed("attack"):
 		_try_player_attack()
 	if Input.is_action_just_pressed("electric_attack"):
-		_try_electric_attack()
+		_try_special_attack()
 
 	var sprinting := sprint_input and player_energy > 0.0 and dash_timer <= 0.0
 	if sprinting:
@@ -396,9 +457,9 @@ func _physics_process(delta: float) -> void:
 
 
 func _build_player() -> void:
-	pikachu_texture = load("res://assets/pikachu_sheet.png") as Texture2D
-	if pikachu_texture == null:
-		push_error("No se encontró assets/pikachu_sheet.png")
+	selected_sprite_texture = _starter_texture(selected_pokemon_id)
+	if selected_sprite_texture == null:
+		push_error("No se encontró el sprite del Pokémon elegido")
 		return
 
 	frames = SpriteFrames.new()
@@ -413,16 +474,17 @@ func _build_player() -> void:
 	frames.set_animation_loop("run", true)
 	frames.set_animation_loop("idle", true)
 	frames.set_animation_loop("attack", false)
-	_add_atlas_frame(pikachu_texture, IDLE_RECT, "idle")
-	for frame_rect in WALK_RECTS:
-		_add_atlas_frame(pikachu_texture, frame_rect, "walk")
-	for frame_rect in RUN_RECTS:
-		_add_atlas_frame(pikachu_texture, frame_rect, "run")
-	for frame_rect in ATTACK_RECTS:
-		_add_atlas_frame(pikachu_texture, frame_rect, "attack")
+	for frame_rect in _starter_frame_regions("idle"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "idle")
+	for frame_rect in _starter_frame_regions("walk"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "walk")
+	for frame_rect in _starter_frame_regions("run"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "run")
+	for frame_rect in _starter_frame_regions("attack"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "attack")
 
 	player = CharacterBody2D.new()
-	player.name = "Pikachu"
+	player.name = _starter_name(selected_pokemon_id)
 	player.motion_mode = CharacterBody2D.MOTION_MODE_FLOATING
 	player.collision_layer = 1
 	player.collision_mask = 3
@@ -435,12 +497,60 @@ func _build_player() -> void:
 	player_sprite = AnimatedSprite2D.new()
 	player_sprite.sprite_frames = frames
 	player_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
-	player_sprite.scale = Vector2(0.7, 0.7)
+	var starter_scale := 0.7
+	if selected_pokemon_id == "bulbasaur":
+		starter_scale = 0.9
+	elif selected_pokemon_id == "squirtle":
+		starter_scale = 0.76
+	player_sprite.scale = Vector2.ONE * starter_scale
 	player_sprite.z_index = 2
 	player.add_child(player_sprite)
 	player_sprite.animation = "idle"
 	player_sprite.play()
 	world_root.add_child(player)
+
+
+func _starter_name(pokemon_id: String) -> String:
+	match pokemon_id:
+		"charmander": return "Charmander"
+		"squirtle": return "Squirtle"
+		"bulbasaur": return "Bulbasaur"
+	return "Pikachu"
+
+
+func _starter_texture(pokemon_id: String) -> Texture2D:
+	match pokemon_id:
+		"charmander": return charmader_texture
+		"squirtle": return squirtle_texture
+		"bulbasaur": return bulbasaur_texture
+	return pikachu_texture
+
+
+func _starter_frame_regions(animation: String) -> Array[Rect2i]:
+	if selected_pokemon_id == "charmander":
+		match animation:
+			"idle": return [Rect2i(11, 5, 43, 41)]
+			"walk": return [Rect2i(7, 108, 44, 36), Rect2i(57, 110, 44, 34), Rect2i(109, 108, 46, 33), Rect2i(164, 111, 43, 32)]
+			"run": return [Rect2i(11, 151, 43, 42), Rect2i(64, 151, 42, 42), Rect2i(113, 153, 45, 40), Rect2i(167, 153, 47, 40)]
+			"attack": return [Rect2i(11, 200, 43, 42), Rect2i(62, 201, 45, 41), Rect2i(118, 200, 41, 42)]
+	elif selected_pokemon_id == "squirtle":
+		match animation:
+			"idle": return [Rect2i(7, 2, 41, 38)]
+			"walk": return [Rect2i(2, 93, 44, 35), Rect2i(49, 92, 46, 34), Rect2i(98, 94, 43, 33), Rect2i(143, 93, 44, 34)]
+			"run": return [Rect2i(2, 159, 41, 38), Rect2i(49, 159, 36, 38), Rect2i(89, 159, 35, 36), Rect2i(129, 159, 34, 34)]
+			"attack": return [Rect2i(2, 203, 41, 38), Rect2i(52, 203, 37, 38), Rect2i(92, 203, 35, 38)]
+	elif selected_pokemon_id == "bulbasaur":
+		match animation:
+			"idle": return [Rect2i(1, 1, 34, 31)]
+			"walk": return [Rect2i(1, 63, 36, 31), Rect2i(38, 62, 34, 30), Rect2i(74, 61, 34, 33), Rect2i(109, 63, 34, 31)]
+			"run": return [Rect2i(1, 95, 34, 31), Rect2i(36, 95, 35, 31)]
+			"attack": return [Rect2i(0, 128, 34, 30), Rect2i(35, 127, 34, 31), Rect2i(70, 127, 34, 31), Rect2i(105, 128, 36, 30)]
+	match animation:
+		"idle": return [IDLE_RECT]
+		"walk": return WALK_RECTS
+		"run": return RUN_RECTS
+		"attack": return ATTACK_RECTS
+	return []
 
 
 func _setup_audio() -> void:
@@ -576,7 +686,7 @@ func _build_map_panel() -> void:
 func _update_map_panel() -> void:
 	if map_panel == null or map_canvas == null:
 		return
-	if map_expanded:
+	if map_visible:
 		map_panel.position = Vector2(8, 8)
 		map_panel.size = Vector2(328, 176)
 		map_title.position = Vector2(7, 3)
@@ -594,6 +704,7 @@ func _update_map_panel() -> void:
 		map_canvas.position = Vector2(5, 16)
 		map_canvas.size = Vector2(102, 56)
 		map_legend.visible = false
+	map_panel.visible = map_visible and game_started
 	var visited_count := 0
 	for room_value in dungeon_rooms.values():
 		if bool(room_value.get("visited", false)):
@@ -686,6 +797,190 @@ func _update_map_panel() -> void:
 			node_label.add_theme_color_override("font_color", Color(0.08, 0.10, 0.11))
 			node_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 			room_node.add_child(node_label)
+
+
+func _build_menu() -> void:
+	menu_overlay = ColorRect.new()
+	menu_overlay.name = "StartMenu"
+	menu_overlay.position = Vector2.ZERO
+	menu_overlay.size = Vector2(344, 244)
+	menu_overlay.color = Color(0.025, 0.045, 0.065, 0.97)
+	menu_overlay.z_index = 100
+	add_child(menu_overlay)
+
+	menu_title = _make_menu_label(Vector2(18, 13), "POKÉDUNGEON", 18, Color(1.0, 0.83, 0.28))
+	menu_title.size = Vector2(308, 24)
+	menu_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	menu_subtitle = _make_menu_label(Vector2(22, 41), "Elige a tu Pokémon inicial", 9, Color(0.88, 0.90, 0.84))
+	menu_subtitle.size = Vector2(300, 15)
+	menu_subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+
+	var starter_ids := ["pikachu", "charmander", "squirtle", "bulbasaur"]
+	var starter_names := ["Pikachu", "Charmander", "Squirtle", "Bulbasaur"]
+	for index in range(starter_ids.size()):
+		var button := Button.new()
+		button.position = Vector2(13 + index * 80, 67)
+		button.size = Vector2(76, 47)
+		button.text = ""
+		button.add_theme_color_override("font_color", Color(0.93, 0.93, 0.83))
+		button.add_theme_color_override("font_hover_color", Color(1.0, 0.85, 0.34))
+		button.pressed.connect(_select_starter.bind(starter_ids[index]))
+		menu_overlay.add_child(button)
+		var preview := TextureRect.new()
+		preview.texture = _atlas_texture(_starter_texture(starter_ids[index]), _starter_preview_region(starter_ids[index]))
+		preview.position = Vector2(26, 1)
+		preview.size = Vector2(24, 24)
+		preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		preview.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		preview.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		button.add_child(preview)
+		var starter_label := Label.new()
+		starter_label.position = Vector2(1, 29)
+		starter_label.size = Vector2(74, 13)
+		starter_label.text = starter_names[index]
+		starter_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		starter_label.add_theme_font_size_override("font_size", 7)
+		starter_label.add_theme_color_override("font_color", Color(0.93, 0.93, 0.83))
+		starter_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		button.add_child(starter_label)
+		starter_select_nodes.append(button)
+		if selected_pokemon_id == starter_ids[index]:
+			button.grab_focus()
+
+	menu_start_button = _make_menu_button(Vector2(46, 133), Vector2(120, 26), "Nueva aventura", Callable(self, "_start_new_game"))
+	menu_continue_button = _make_menu_button(Vector2(178, 133), Vector2(120, 26), "Continuar", Callable(self, "_continue_game"))
+	menu_continue_button.disabled = not has_saved_game
+	menu_quit_button = _make_menu_button(Vector2(114, 169), Vector2(116, 23), "Salir", Callable(self, "_quit_game"))
+	var menu_hint := _make_menu_label(Vector2(15, 213), "WASD mover  ·  ESPACIO atacar  ·  M mapa", 8, Color(0.7, 0.76, 0.75))
+	menu_hint.size = Vector2(314, 15)
+	menu_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_update_starter_selection()
+
+
+func _make_menu_label(label_position: Vector2, text: String, font_size: int, font_color: Color) -> Label:
+	var label := Label.new()
+	label.position = label_position
+	label.text = text
+	label.add_theme_font_size_override("font_size", font_size)
+	label.add_theme_color_override("font_color", font_color)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	menu_overlay.add_child(label)
+	return label
+
+
+func _make_menu_button(button_position: Vector2, button_size: Vector2, text: String, callback: Callable) -> Button:
+	var button := Button.new()
+	button.position = button_position
+	button.size = button_size
+	button.text = text
+	button.add_theme_font_size_override("font_size", 9)
+	button.add_theme_color_override("font_color", Color(0.94, 0.92, 0.78))
+	button.pressed.connect(callback)
+	menu_overlay.add_child(button)
+	return button
+
+
+func _starter_preview_region(pokemon_id: String) -> Rect2i:
+	match pokemon_id:
+		"charmander": return Rect2i(11, 5, 43, 41)
+		"squirtle": return Rect2i(7, 2, 41, 38)
+		"bulbasaur": return Rect2i(1, 1, 34, 31)
+	return IDLE_RECT
+
+
+func _select_starter(pokemon_id: String) -> void:
+	selected_pokemon_id = pokemon_id
+	_update_starter_selection()
+
+
+func _update_starter_selection() -> void:
+	var starter_ids := ["pikachu", "charmander", "squirtle", "bulbasaur"]
+	for index in range(starter_select_nodes.size()):
+		var button := starter_select_nodes[index] as Button
+		button.modulate = Color(1.0, 0.84, 0.45) if starter_ids[index] == selected_pokemon_id else Color.WHITE
+	if menu_subtitle:
+		match selected_pokemon_id:
+			"charmander": menu_subtitle.text = "Nv. 5 · Llamarada lineal · 30 energía"
+			"squirtle": menu_subtitle.text = "Nv. 5 · Chorro de caída · 40 energía"
+			"bulbasaur": menu_subtitle.text = "Nv. 5 · Bomba de área · consume toda la energía"
+			_: menu_subtitle.text = "Nv. 5 · Rayo lineal · 30 energía"
+
+
+func _set_player_starter(pokemon_id: String) -> void:
+	selected_pokemon_id = pokemon_id
+	selected_sprite_texture = _starter_texture(selected_pokemon_id)
+	frames = SpriteFrames.new()
+	for animation in ["idle", "walk", "run", "attack"]:
+		frames.add_animation(animation)
+	frames.set_animation_speed(animation, 8.0 if animation == "walk" else 11.0 if animation == "run" else 9.0)
+		frames.set_animation_loop(animation, animation != "attack")
+	for frame_rect in _starter_frame_regions("idle"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "idle")
+	for frame_rect in _starter_frame_regions("walk"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "walk")
+	for frame_rect in _starter_frame_regions("run"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "run")
+	for frame_rect in _starter_frame_regions("attack"):
+		_add_atlas_frame(selected_sprite_texture, frame_rect, "attack")
+	player.name = _starter_name(selected_pokemon_id)
+	player_sprite.sprite_frames = frames
+	player_sprite.scale = Vector2.ONE * (0.9 if selected_pokemon_id == "bulbasaur" else 0.76 if selected_pokemon_id == "squirtle" else 0.7)
+	player_sprite.play("idle")
+	animation_name = "idle"
+	_update_inventory_hud()
+
+
+func _start_new_game() -> void:
+	game_started = true
+	player_is_dead = false
+	player_health = PLAYER_MAX_HEALTH
+	player_energy = MAX_ENERGY
+	experience = 0
+	experience_to_next_level = EXPERIENCE_PER_LEVEL
+	player_level = 1
+	potions_collected = 0
+	restore_all_collected = 0
+	revives = 0
+	max_revives = 0
+	_create_new_dungeon()
+	current_room_index = 0
+	room_sprite.texture = load(str(ROOMS[current_room_index]["path"]))
+	_set_player_starter(selected_pokemon_id)
+	player.position = PLAYER_START
+	menu_overlay.visible = false
+	map_visible = false
+	_clear_reward_pickups()
+	_clear_geodudes()
+	_spawn_obstacles()
+	_spawn_geodude()
+	_update_health_bars()
+	_update_inventory_hud()
+	_update_map_panel()
+	_save_dungeon_state()
+	has_saved_game = true
+	saved_pokemon_id = selected_pokemon_id
+	menu_continue_button.disabled = false
+
+
+func _continue_game() -> void:
+	if not has_saved_game:
+		return
+	game_started = true
+	_set_player_starter(saved_pokemon_id)
+	selected_pokemon_id = saved_pokemon_id
+	_update_starter_selection()
+	player.position = PLAYER_START
+	menu_overlay.visible = false
+	map_visible = false
+	_update_map_panel()
+	_update_health_bars()
+	_update_inventory_hud()
+	_save_dungeon_state()
+
+
+func _quit_game() -> void:
+	get_tree().quit()
 
 
 func _build_revive_panel() -> void:
@@ -803,7 +1098,7 @@ func _make_health_bar(bar_position: Vector2, fill_color: Color, is_enemy_bar: bo
 
 func _update_health_bars() -> void:
 	if player_health_fill:
-		player_health_label.text = "VIDA %d/%d" % [int(player_health), int(PLAYER_MAX_HEALTH)]
+		player_health_label.text = "%s %d/%d" % [_starter_name(selected_pokemon_id).to_upper(), int(player_health), int(PLAYER_MAX_HEALTH)]
 		player_health_fill.size.x = 104.0 * player_health / PLAYER_MAX_HEALTH
 	if geodude_health_fill:
 		var alive_states: Array[Dictionary] = []
@@ -1088,12 +1383,12 @@ func _create_geodude(candidate: Vector2, index: int, enemy_level: int) -> void:
 
 func _geodude_health_for_level(enemy_level: int) -> int:
 	var level_bonus := maxi(0, enemy_level - 1)
-	return int(round(GEODUDE_MAX_HEALTH * (1.0 + GEODUDE_HEALTH_PER_LEVEL * float(level_bonus))))
+	return int(round(GEODUDE_MAX_HEALTH * pow(1.0 + GEODUDE_HEALTH_PER_LEVEL, float(level_bonus))))
 
 
 func _geodude_attack_for_level(enemy_level: int) -> float:
 	var level_bonus := maxi(0, enemy_level - 1)
-	return GEODUDE_ATTACK_DAMAGE * (1.0 + GEODUDE_DAMAGE_PER_LEVEL * float(level_bonus))
+	return GEODUDE_ATTACK_DAMAGE * pow(1.0 + GEODUDE_DAMAGE_PER_LEVEL, float(level_bonus))
 
 
 func _current_room_is_cleared() -> bool:
@@ -1247,6 +1542,8 @@ func _try_dash() -> void:
 
 
 func _try_electric_attack() -> void:
+	if selected_pokemon_id != "pikachu":
+		return
 	if player_level < 5 or player_attack_cooldown > 0.0:
 		return
 	if player_energy < ELECTRIC_RAY_ENERGY_COST:
@@ -1276,7 +1573,7 @@ func _try_electric_attack() -> void:
 	hitbox.position = Vector2(27.0, 0.0)
 	bolt.add_child(hitbox)
 	var ray_sprite := Sprite2D.new()
-	ray_sprite.texture = _atlas_texture(pikachu_texture, LIGHTNING_RECT)
+	ray_sprite.texture = _atlas_texture(selected_sprite_texture, LIGHTNING_RECT)
 	ray_sprite.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
 	ray_sprite.scale = Vector2(0.48, 0.48)
 	ray_sprite.position = Vector2(27.0, 0.0)
@@ -1288,6 +1585,129 @@ func _try_electric_attack() -> void:
 	var tween := create_tween()
 	tween.tween_property(bolt, "position", bolt.position + direction * 22.0, 0.18)
 	tween.tween_callback(bolt.queue_free)
+
+
+func _try_special_attack() -> void:
+	if player_level < 5:
+		_show_reward_message("Habilidad especial disponible en nivel 5")
+		return
+	match selected_pokemon_id:
+		"pikachu": _try_electric_attack()
+		"charmander": _try_fire_attack()
+		"squirtle": _try_water_attack()
+		"bulbasaur": _try_bulbasaur_bomb()
+
+
+func _prepare_starter_special(energy_cost: float, special_name: String) -> bool:
+	if player_attack_cooldown > 0.0:
+		return false
+	if player_energy < energy_cost:
+		_show_reward_message("Energía insuficiente para " + special_name)
+		return false
+	player_energy -= energy_cost
+	energy_regen_delay = ENERGY_REGEN_DELAY
+	player_attack_cooldown = 0.85
+	player_attack_timer = 0.40
+	animation_name = "attack"
+	player_sprite.play("attack")
+	_update_energy_hud()
+	return true
+
+
+func _try_fire_attack() -> void:
+	if not _prepare_starter_special(30.0, "Lanzallamas"):
+		return
+	var direction := Vector2.LEFT if facing_left else Vector2.RIGHT
+	var projectile := Area2D.new()
+	projectile.name = "CharmanderFireball"
+	projectile.collision_layer = 0
+	projectile.collision_mask = 2
+	projectile.position = player.position + direction * 13.0
+	projectile.rotation = direction.angle()
+	projectile.set_meta("damage", _player_attack_damage() * 1.5)
+	var shape := CircleShape2D.new()
+	shape.radius = 12.0
+	var collision := CollisionShape2D.new()
+	collision.shape = shape
+	projectile.add_child(collision)
+	var flame := AnimatedSprite2D.new()
+	flame.sprite_frames = fire_effect_frames
+	flame.animation = "effect"
+	flame.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	flame.scale = Vector2(0.13, 0.15)
+	flame.rotation = deg_to_rad(90.0)
+	projectile.add_child(flame)
+	flame.play("effect")
+	projectile.body_entered.connect(_on_starter_projectile_hit.bind(projectile))
+	world_root.add_child(projectile)
+	var projectile_tween := create_tween()
+	projectile_tween.tween_property(projectile, "position", projectile.position + direction * 88.0, 0.52)
+	projectile_tween.tween_callback(projectile.queue_free)
+
+
+func _try_water_attack() -> void:
+	if not _prepare_starter_special(40.0, "Chorro de Agua"):
+		return
+	var direction := Vector2.LEFT if facing_left else Vector2.RIGHT
+	var impact_position := player.position + direction * 55.0
+	var splash := AnimatedSprite2D.new()
+	splash.name = "SquirtleWaterImpact"
+	splash.sprite_frames = water_effect_frames
+	splash.animation = "effect"
+	splash.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	splash.scale = Vector2(0.40, 0.38)
+	splash.position = impact_position + Vector2(0, -48)
+	splash.modulate = Color(0.78, 0.93, 1.0, 0.95)
+	splash.z_index = 5
+	world_root.add_child(splash)
+	splash.play("effect")
+	var fall_tween := create_tween()
+	fall_tween.tween_property(splash, "position", impact_position, 0.32).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
+	fall_tween.tween_callback(_damage_enemies_in_radius.bind(impact_position, 30.0, _player_attack_damage() * 1.8))
+	fall_tween.tween_property(splash, "scale", Vector2(0.58, 0.20), 0.16)
+	fall_tween.parallel().tween_property(splash, "modulate:a", 0.0, 0.16)
+	fall_tween.tween_callback(splash.queue_free)
+
+
+func _try_bulbasaur_bomb() -> void:
+	if not _prepare_starter_special(MAX_ENERGY, "Bomba de Semillas"):
+		return
+	var explosion := AnimatedSprite2D.new()
+	explosion.name = "BulbasaurSeedBomb"
+	explosion.sprite_frames = bulbasaur_bomb_frames
+	explosion.animation = "effect"
+	explosion.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	explosion.scale = Vector2(0.30, 0.30)
+	explosion.position = player.position
+	explosion.z_index = 6
+	world_root.add_child(explosion)
+	explosion.play("effect")
+	_damage_enemies_in_radius(player.position, 39.0, _player_attack_damage() * 4.0)
+	var bomb_tween := create_tween()
+	bomb_tween.tween_property(explosion, "scale", Vector2(0.48, 0.48), 0.24)
+	bomb_tween.parallel().tween_property(explosion, "modulate:a", 0.0, 0.34)
+	bomb_tween.tween_callback(explosion.queue_free)
+
+
+func _on_starter_projectile_hit(body: Node2D, projectile: Area2D) -> void:
+	if not is_instance_valid(projectile) or not (body is CharacterBody2D):
+		return
+	var enemy := body as CharacterBody2D
+	if not _has_clear_path(player.global_position, enemy.global_position):
+		return
+	_damage_geodude(enemy, float(projectile.get_meta("damage")))
+	projectile.queue_free()
+
+
+func _damage_enemies_in_radius(center: Vector2, radius: float, damage: float) -> void:
+	var hit_targets: Array[CharacterBody2D] = []
+	for enemy_state in geodudes:
+		var enemy: CharacterBody2D = enemy_state["body"]
+		if is_instance_valid(enemy) and enemy.position.distance_to(center) <= radius:
+			hit_targets.append(enemy)
+	for enemy in hit_targets:
+		if is_instance_valid(enemy) and _has_clear_path(center, enemy.global_position):
+			_damage_geodude(enemy, damage)
 
 
 func _on_electric_ray_hit(body: Node2D, bolt: Area2D) -> void:
@@ -1620,8 +2040,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_ESCAPE:
 			get_tree().quit()
-		if event.is_action_pressed("show_map"):
-			map_expanded = not map_expanded
+		if event.is_action_pressed("show_map") and game_started and not room_transitioning:
+			map_visible = not map_visible
+			map_expanded = map_visible
 			_update_map_panel()
 			get_viewport().set_input_as_handled()
 		if event.is_action_pressed("restart") and player_is_dead and _revive_count() == 0:
