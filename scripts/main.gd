@@ -11,6 +11,7 @@ const DASH_ENERGY_COST := 25.0
 const DASH_DURATION := 0.20
 const DASH_SPEED := 210.0
 const ELECTRIC_RAY_ENERGY_COST := 30.0
+const BULBASAUR_BOMB_RADIUS := 58.5
 const ENERGY_REGEN_DELAY := 0.30
 const PLAYER_MAX_HEALTH := 100.0
 const GEODUDE_MAX_HEALTH := 30.0
@@ -31,6 +32,22 @@ const MAX_GEODUDES_PER_ROOM := 3
 const GEODUDE_HEALTH_PER_LEVEL := 0.20
 const GEODUDE_DAMAGE_PER_LEVEL := 0.10
 const DUNGEON_SAVE_PATH := "user://dungeon_map.json"
+const DUNGEON_MAP_VERSION := 6
+const ROOM_MAP_STEP := 1
+const DUNGEON_ROOM_COUNT := 20
+const DUNGEON_GRID_WIDTH := 6
+const DUNGEON_GRID_HEIGHT := 6
+# Randomly selected connected 6x6 layouts with exactly 20 rooms. Every
+# layout uses compatible door masks and contains alternate routes.
+const DUNGEON_LAYOUT_MASKS: Array[int] = [
+	1599468359, 1431829955, 43648545734, 1203237703, 9557767046, 1706554310,
+	74956763, 17471372739, 1707075468, 1710617542, 10368119235, 8748269272,
+	2390228760, 36037259715, 633336774, 1130364355, 5628097414, 1811739075,
+	1170208652, 5896466883, 1170207686, 9822925766, 4512544652, 1136653254,
+	1136654220, 40793600384, 10124849603, 5863436739, 1744630211, 23621919488,
+	637400006, 1266545606, 4521325510, 6442312448, 11257235212, 1199436742,
+	1602023875, 1333654406,
+]
 const LIGHTNING_RECT := Rect2i(292, 12, 28, 122)
 const DOOR_CENTER_X := 172.0
 const DOOR_CENTER_Y := 99.0
@@ -158,12 +175,14 @@ var player_is_dead := false
 var spawned_obstacle_positions: Array[Vector2] = []
 var current_room_index := 0
 var current_room_id := "0"
+var exit_room_id := ""
 var next_room_id := 1
 var dungeon_rooms: Dictionary = {}
 var selected_pokemon_id := "pikachu"
 var saved_pokemon_id := "pikachu"
 var has_saved_game := false
 var game_started := false
+var game_won := false
 var room_transitioning := false
 var map_expanded := false
 var map_visible := false
@@ -207,6 +226,13 @@ func _load_dungeon_state() -> void:
 	if not (loaded_data is Dictionary) or not (loaded_data.get("rooms", {}) is Dictionary):
 		_create_new_dungeon()
 		return
+	var progress: Variant = loaded_data.get("player", {})
+	if int(loaded_data.get("map_version", 0)) != DUNGEON_MAP_VERSION:
+		_restore_saved_player_progress(progress)
+		_create_new_dungeon()
+		has_saved_game = true
+		saved_pokemon_id = selected_pokemon_id
+		return
 	var loaded_rooms: Dictionary = loaded_data.get("rooms", {})
 	var saved_room_id := str(loaded_data.get("current_room_id", "0"))
 	if loaded_rooms.is_empty() or not loaded_rooms.has(saved_room_id):
@@ -214,41 +240,120 @@ func _load_dungeon_state() -> void:
 		return
 	dungeon_rooms = loaded_rooms
 	current_room_id = saved_room_id
+	exit_room_id = str(loaded_data.get("exit_room_id", ""))
 	next_room_id = maxi(1, int(loaded_data.get("next_room_id", dungeon_rooms.size())))
 	var saved_room: Dictionary = dungeon_rooms[current_room_id]
 	current_room_index = clampi(int(saved_room.get("template", 0)), 0, ROOMS.size() - 1)
 	saved_room["visited"] = true
 	dungeon_rooms[current_room_id] = saved_room
-	var progress: Variant = loaded_data.get("player", {})
-	if progress is Dictionary:
-		selected_pokemon_id = str(progress.get("pokemon", "pikachu"))
+	_restore_saved_player_progress(progress)
+	game_won = bool(loaded_data.get("completed", false))
+	if not _is_dungeon_graph_valid():
+		_create_new_dungeon()
+		has_saved_game = true
 		saved_pokemon_id = selected_pokemon_id
-		player_health = clampf(float(progress.get("health", PLAYER_MAX_HEALTH)), 1.0, PLAYER_MAX_HEALTH)
-		player_energy = clampf(float(progress.get("energy", MAX_ENERGY)), 0.0, MAX_ENERGY)
-		player_level = maxi(1, int(progress.get("level", 1)))
-		experience = maxi(0, int(progress.get("experience", 0)))
-		experience_to_next_level = maxi(EXPERIENCE_PER_LEVEL, int(progress.get("experience_to_next_level", EXPERIENCE_PER_LEVEL)))
-		potions_collected = maxi(0, int(progress.get("potions", 0)))
-		restore_all_collected = maxi(0, int(progress.get("restore_all", 0)))
-		revives = maxi(0, int(progress.get("revives", 0)))
-		max_revives = maxi(0, int(progress.get("max_revives", 0)))
+		return
 	has_saved_game = true
-	_ensure_room_connections(current_room_id)
+	saved_pokemon_id = selected_pokemon_id
+
+
+func _restore_saved_player_progress(progress: Variant) -> void:
+	if not (progress is Dictionary):
+		return
+	selected_pokemon_id = str(progress.get("pokemon", "pikachu"))
+	saved_pokemon_id = selected_pokemon_id
+	player_health = clampf(float(progress.get("health", PLAYER_MAX_HEALTH)), 1.0, PLAYER_MAX_HEALTH)
+	player_energy = clampf(float(progress.get("energy", MAX_ENERGY)), 0.0, MAX_ENERGY)
+	player_level = maxi(1, int(progress.get("level", 1)))
+	experience = maxi(0, int(progress.get("experience", 0)))
+	experience_to_next_level = maxi(EXPERIENCE_PER_LEVEL, int(progress.get("experience_to_next_level", EXPERIENCE_PER_LEVEL)))
+	potions_collected = maxi(0, int(progress.get("potions", 0)))
+	restore_all_collected = maxi(0, int(progress.get("restore_all", 0)))
+	revives = maxi(0, int(progress.get("revives", 0)))
+	max_revives = maxi(0, int(progress.get("max_revives", 0)))
 
 
 func _create_new_dungeon() -> void:
 	dungeon_rooms.clear()
-	current_room_id = "0"
-	next_room_id = 1
-	current_room_index = 0
-	dungeon_rooms[current_room_id] = {
-		"template": current_room_index,
-		"map_position": [0, 0],
-		"visited": true,
-		"cleared": false,
-		"connections": {},
-	}
-	_ensure_room_connections(current_room_id)
+	game_won = false
+	var layout_mask: int = DUNGEON_LAYOUT_MASKS[rng.randi_range(0, DUNGEON_LAYOUT_MASKS.size() - 1)]
+	var room_ids_by_position: Dictionary = {}
+	var room_id_counter := 0
+	for cell_index in range(DUNGEON_GRID_WIDTH * DUNGEON_GRID_HEIGHT):
+		if (layout_mask & (1 << cell_index)) == 0:
+			continue
+		var cell_x := cell_index % DUNGEON_GRID_WIDTH
+		var cell_y := floori(float(cell_index) / float(DUNGEON_GRID_WIDTH))
+		var position := Vector2i(cell_x, cell_y)
+		var openings: Array[String] = []
+		for direction in ["north", "east", "south", "west"]:
+			var neighbor_position: Vector2i = position + _map_direction_step(direction)
+			if neighbor_position.x < 0 or neighbor_position.x >= DUNGEON_GRID_WIDTH or neighbor_position.y < 0 or neighbor_position.y >= DUNGEON_GRID_HEIGHT:
+				continue
+			var neighbor_index := neighbor_position.y * DUNGEON_GRID_WIDTH + neighbor_position.x
+			if (layout_mask & (1 << neighbor_index)) != 0:
+				openings.append(direction)
+		var template_index := _room_template_for_exits(openings)
+		if template_index < 0:
+			push_error("El diseño de mazmorra no coincide con una plantilla de sala")
+			return
+		var room_id := str(room_id_counter)
+		room_id_counter += 1
+		room_ids_by_position[position] = room_id
+		dungeon_rooms[room_id] = {
+			"template": template_index,
+			"map_position": [position.x, position.y],
+			"visited": false,
+			"cleared": false,
+			"is_exit": false,
+			"connections": {},
+		}
+
+	for room_id_value in dungeon_rooms.keys():
+		var room_id := str(room_id_value)
+		var room: Dictionary = dungeon_rooms[room_id]
+		var connections: Dictionary = {}
+		var position := _room_grid_position(room)
+		var template_index := int(room["template"])
+		for direction in ROOMS[template_index]["exits"]:
+			var target_position: Vector2i = position + _map_direction_step(direction)
+			var target_room_id := str(room_ids_by_position.get(target_position, ""))
+			if target_room_id.is_empty():
+				push_error("La sala %s tiene una salida sin pareja en %s" % [room_id, direction])
+				return
+			connections[direction] = target_room_id
+		room["connections"] = connections
+		dungeon_rooms[room_id] = room
+
+	var room_ids: Array[String] = []
+	for room_id_value in dungeon_rooms.keys():
+		room_ids.append(str(room_id_value))
+	if room_ids.is_empty():
+		push_error("No se pudo generar ninguna sala")
+		return
+	exit_room_id = room_ids[rng.randi_range(0, room_ids.size() - 1)]
+	var exit_room: Dictionary = dungeon_rooms[exit_room_id]
+	exit_room["is_exit"] = true
+	dungeon_rooms[exit_room_id] = exit_room
+	var exit_distances := _room_distances_from(exit_room_id)
+	var farthest_room_ids: Array[String] = []
+	var farthest_distance := -1
+	for room_id in room_ids:
+		var room_distance := int(exit_distances.get(room_id, -1))
+		if room_distance > farthest_distance:
+			farthest_distance = room_distance
+			farthest_room_ids.clear()
+			farthest_room_ids.append(room_id)
+		elif room_distance == farthest_distance:
+			farthest_room_ids.append(room_id)
+	current_room_id = farthest_room_ids[rng.randi_range(0, farthest_room_ids.size() - 1)]
+	var start_room: Dictionary = dungeon_rooms[current_room_id]
+	start_room["visited"] = true
+	dungeon_rooms[current_room_id] = start_room
+	current_room_index = int(start_room["template"])
+	next_room_id = dungeon_rooms.size()
+	if not _is_dungeon_graph_valid():
+		push_error("Se generó una mazmorra con conexiones incompatibles")
 
 
 func _save_dungeon_state() -> void:
@@ -256,7 +361,10 @@ func _save_dungeon_state() -> void:
 		return
 	var save_data := {
 		"current_room_id": current_room_id,
+		"exit_room_id": exit_room_id,
 		"next_room_id": next_room_id,
+		"map_version": DUNGEON_MAP_VERSION,
+		"completed": game_won,
 		"rooms": dungeon_rooms,
 		"player": {
 			"pokemon": selected_pokemon_id,
@@ -276,72 +384,105 @@ func _save_dungeon_state() -> void:
 		save_file.store_string(JSON.stringify(save_data))
 
 
-func _ensure_room_connections(room_id: String) -> void:
-	if not dungeon_rooms.has(room_id):
-		return
-	var room: Dictionary = dungeon_rooms[room_id]
-	var template_index := clampi(int(room.get("template", 0)), 0, ROOMS.size() - 1)
-	var connections: Dictionary = room.get("connections", {})
-	for direction in ROOMS[template_index]["exits"]:
-		if connections.has(direction):
-			continue
-		var entry_direction := _opposite_direction(str(direction))
-		var template_choices: Array[int] = []
-		for candidate_index in range(ROOMS.size()):
-			if ROOMS[candidate_index]["exits"].has(entry_direction):
-				template_choices.append(candidate_index)
-		if template_choices.is_empty():
-			continue
-		var child_id := str(next_room_id)
-		next_room_id += 1
-		var child_template: int = template_choices[rng.randi_range(0, template_choices.size() - 1)]
-		var child_connections: Dictionary = {}
-		child_connections[entry_direction] = room_id
-		var child_position := _new_map_position(room, str(direction))
-		dungeon_rooms[child_id] = {
-			"template": child_template,
-			"map_position": [child_position.x, child_position.y],
-			"visited": false,
-			"cleared": false,
-			"connections": child_connections,
-		}
-		connections[str(direction)] = child_id
-	room["connections"] = connections
-	dungeon_rooms[room_id] = room
-	_save_dungeon_state()
-	_update_map_panel()
-
-
-func _new_map_position(parent_room: Dictionary, direction: String) -> Vector2i:
-	var saved_position: Array = parent_room.get("map_position", [0, 0])
-	var parent_position := Vector2i(int(saved_position[0]), int(saved_position[1]))
-	var direction_step := Vector2i.ZERO
+func _map_direction_step(direction: String) -> Vector2i:
 	match direction:
-		"north": direction_step = Vector2i.UP
-		"south": direction_step = Vector2i.DOWN
-		"west": direction_step = Vector2i.LEFT
-		"east": direction_step = Vector2i.RIGHT
-	var perpendicular := Vector2i(-direction_step.y, direction_step.x)
-	var base_position := parent_position + direction_step * 2
-	if not _map_position_is_taken(base_position):
-		return base_position
-	for offset in range(1, dungeon_rooms.size() + 2):
-		var first_option := base_position + perpendicular * (offset * 2)
-		if not _map_position_is_taken(first_option):
-			return first_option
-		var second_option := base_position - perpendicular * (offset * 2)
-		if not _map_position_is_taken(second_option):
-			return second_option
-	return base_position + perpendicular * (dungeon_rooms.size() + 3) * 2
+		"north": return Vector2i.UP * ROOM_MAP_STEP
+		"south": return Vector2i.DOWN * ROOM_MAP_STEP
+		"west": return Vector2i.LEFT * ROOM_MAP_STEP
+		"east": return Vector2i.RIGHT * ROOM_MAP_STEP
+	return Vector2i.ZERO
 
 
-func _map_position_is_taken(candidate_position: Vector2i) -> bool:
-	for room_value in dungeon_rooms.values():
-		var room: Dictionary = room_value
-		var saved_position: Array = room.get("map_position", [0, 0])
-		if Vector2i(int(saved_position[0]), int(saved_position[1])) == candidate_position:
-			return true
-	return false
+func _room_grid_position(room: Dictionary) -> Vector2i:
+	var saved_position: Array = room.get("map_position", [0, 0])
+	if saved_position.size() < 2:
+		return Vector2i(-1000, -1000)
+	return Vector2i(int(saved_position[0]), int(saved_position[1]))
+
+
+func _room_template_for_exits(required_exits: Array[String]) -> int:
+	var compatible_templates: Array[int] = []
+	for template_index in range(ROOMS.size()):
+		var template_exits: Array = ROOMS[template_index]["exits"]
+		if template_exits.size() != required_exits.size():
+			continue
+		var matches := true
+		for direction in required_exits:
+			if not template_exits.has(direction):
+				matches = false
+				break
+		if matches:
+			compatible_templates.append(template_index)
+	if compatible_templates.is_empty():
+		return -1
+	return compatible_templates[rng.randi_range(0, compatible_templates.size() - 1)]
+
+
+func _room_distances_from(start_room_id: String) -> Dictionary:
+	var distances: Dictionary = {start_room_id: 0}
+	var pending_rooms: Array[String] = [start_room_id]
+	while not pending_rooms.is_empty():
+		var source_room_id: String = pending_rooms.pop_front()
+		if not dungeon_rooms.has(source_room_id):
+			continue
+		var source_room: Dictionary = dungeon_rooms[source_room_id]
+		var source_connections: Dictionary = source_room.get("connections", {})
+		for target_room_value in source_connections.values():
+			var target_room_id := str(target_room_value)
+			if distances.has(target_room_id):
+				continue
+			distances[target_room_id] = int(distances[source_room_id]) + 1
+			pending_rooms.append(target_room_id)
+	return distances
+
+
+func _is_dungeon_graph_valid() -> bool:
+	if dungeon_rooms.size() != DUNGEON_ROOM_COUNT or not dungeon_rooms.has(exit_room_id):
+		return false
+	var room_at_position: Dictionary = {}
+	for room_id_value in dungeon_rooms.keys():
+		var room_id := str(room_id_value)
+		var room: Dictionary = dungeon_rooms[room_id]
+		var template_index := int(room.get("template", -1))
+		if template_index < 0 or template_index >= ROOMS.size():
+			return false
+		var position := _room_grid_position(room)
+		if position.x < 0 or position.x >= DUNGEON_GRID_WIDTH or position.y < 0 or position.y >= DUNGEON_GRID_HEIGHT or room_at_position.has(position):
+			return false
+		room_at_position[position] = room_id
+	var exit_room: Dictionary = dungeon_rooms[exit_room_id]
+	if not bool(exit_room.get("is_exit", false)):
+		return false
+	var total_door_count := 0
+	for room_id_value in dungeon_rooms.keys():
+		var room_id := str(room_id_value)
+		var room: Dictionary = dungeon_rooms[room_id]
+		var position := _room_grid_position(room)
+		var template_index := int(room["template"])
+		var exits: Array = ROOMS[template_index]["exits"]
+		var connections: Dictionary = room.get("connections", {})
+		if connections.size() != exits.size():
+			return false
+		total_door_count += connections.size()
+		for direction in ["north", "east", "south", "west"]:
+			var adjacent_room_id := str(room_at_position.get(position + _map_direction_step(direction), ""))
+			if adjacent_room_id.is_empty():
+				if exits.has(direction) or connections.has(direction):
+					return false
+				continue
+			if not exits.has(direction) or str(connections.get(direction, "")) != adjacent_room_id:
+				return false
+			var adjacent_room: Dictionary = dungeon_rooms[adjacent_room_id]
+			var adjacent_template_index := int(adjacent_room.get("template", -1))
+			if adjacent_template_index < 0 or adjacent_template_index >= ROOMS.size():
+				return false
+			var opposite := _opposite_direction(direction)
+			var adjacent_exits: Array = ROOMS[adjacent_template_index]["exits"]
+			var adjacent_connections: Dictionary = adjacent_room.get("connections", {})
+			if not adjacent_exits.has(opposite) or str(adjacent_connections.get(opposite, "")) != room_id:
+				return false
+	var loop_count := int(total_door_count / 2) - dungeon_rooms.size() + 1
+	return loop_count >= 1 and _room_distances_from(exit_room_id).size() == DUNGEON_ROOM_COUNT
 
 
 func _load_starter_assets() -> void:
@@ -367,6 +508,9 @@ func _make_effect_frames(texture_path: String, regions: Array[Rect2i]) -> Sprite
 
 func _physics_process(delta: float) -> void:
 	if not game_started:
+		return
+	if game_won:
+		player.velocity = Vector2.ZERO
 		return
 	reward_message_timer = maxf(0.0, reward_message_timer - delta)
 	if reward_message_timer == 0.0 and reward_label:
@@ -410,7 +554,9 @@ func _physics_process(delta: float) -> void:
 		var speed := RUN_SPEED if sprinting else WALK_SPEED
 		player.velocity = direction * speed
 	player.move_and_slide()
-	var exits: Array = ROOMS[current_room_index]["exits"]
+	var current_room: Dictionary = dungeon_rooms.get(current_room_id, {})
+	var current_connections: Dictionary = current_room.get("connections", {})
+	var exits: Array = current_connections.keys()
 	var near_side_door := absf(player.position.y - DOOR_CENTER_Y) <= 12.0
 	var min_x := 40.0
 	var max_x := VIEW_SIZE.x - 40.0
@@ -445,7 +591,7 @@ func _physics_process(delta: float) -> void:
 		facing_left = true
 	elif direction.x > 0.1:
 		facing_left = false
-	player_sprite.flip_h = facing_left
+	_update_player_facing()
 
 	if animation_name != "attack":
 		var next_animation := "run" if sprinting or dash_timer > 0.0 else "walk" if direction.length_squared() > 0.0 else "idle"
@@ -530,20 +676,20 @@ func _starter_frame_regions(animation: String) -> Array[Rect2i]:
 	if selected_pokemon_id == "charmander":
 		match animation:
 			"idle": return [Rect2i(11, 5, 43, 41)]
-			"walk": return [Rect2i(7, 108, 44, 36), Rect2i(57, 110, 44, 34), Rect2i(109, 108, 46, 33), Rect2i(164, 111, 43, 32)]
-			"run": return [Rect2i(11, 151, 43, 42), Rect2i(64, 151, 42, 42), Rect2i(113, 153, 45, 40), Rect2i(167, 153, 47, 40)]
+			"walk": return [Rect2i(11, 151, 43, 42), Rect2i(64, 151, 42, 42), Rect2i(113, 153, 45, 40), Rect2i(167, 153, 47, 40)]
+			"run": return [Rect2i(7, 108, 44, 36), Rect2i(57, 110, 44, 34), Rect2i(109, 108, 46, 33), Rect2i(164, 111, 43, 32)]
 			"attack": return [Rect2i(11, 200, 43, 42), Rect2i(62, 201, 45, 41), Rect2i(118, 200, 41, 42)]
 	elif selected_pokemon_id == "squirtle":
 		match animation:
 			"idle": return [Rect2i(7, 2, 41, 38)]
-			"walk": return [Rect2i(2, 93, 44, 35), Rect2i(49, 92, 46, 34), Rect2i(98, 94, 43, 33), Rect2i(143, 93, 44, 34)]
-			"run": return [Rect2i(2, 159, 41, 38), Rect2i(49, 159, 36, 38), Rect2i(89, 159, 35, 36), Rect2i(129, 159, 34, 34)]
+			"walk": return [Rect2i(2, 159, 41, 38), Rect2i(49, 159, 36, 38), Rect2i(89, 159, 35, 36), Rect2i(129, 159, 34, 34)]
+			"run": return [Rect2i(2, 93, 44, 35), Rect2i(49, 92, 46, 34), Rect2i(98, 94, 43, 33), Rect2i(143, 93, 44, 34)]
 			"attack": return [Rect2i(2, 203, 41, 38), Rect2i(52, 203, 37, 38), Rect2i(92, 203, 35, 38)]
 	elif selected_pokemon_id == "bulbasaur":
 		match animation:
 			"idle": return [Rect2i(1, 1, 34, 31)]
-			"walk": return [Rect2i(1, 63, 36, 31), Rect2i(38, 62, 34, 30), Rect2i(74, 61, 34, 33), Rect2i(109, 63, 34, 31)]
-			"run": return [Rect2i(1, 95, 34, 31), Rect2i(36, 95, 35, 31)]
+			"walk": return [Rect2i(1, 95, 34, 31), Rect2i(36, 95, 35, 31)]
+			"run": return [Rect2i(1, 63, 36, 31), Rect2i(38, 62, 34, 30), Rect2i(74, 61, 34, 33), Rect2i(109, 63, 34, 31)]
 			"attack": return [Rect2i(0, 128, 34, 30), Rect2i(35, 127, 34, 31), Rect2i(70, 127, 34, 31), Rect2i(105, 128, 36, 30)]
 	match animation:
 		"idle": return [IDLE_RECT]
@@ -675,7 +821,7 @@ func _build_map_panel() -> void:
 	map_panel.add_child(map_canvas)
 
 	map_legend = Label.new()
-	map_legend.text = "ACTUAL  ·  LIMPIA  ·  POR EXPLORAR"
+	map_legend.text = "P ACTUAL  ·  VERDE LIMPIA  ·  GRIS SIN EXPLORAR"
 	map_legend.add_theme_font_size_override("font_size", 7)
 	map_legend.add_theme_color_override("font_color", Color(0.82, 0.84, 0.78))
 	map_legend.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -706,67 +852,64 @@ func _update_map_panel() -> void:
 		map_legend.visible = false
 	map_panel.visible = map_visible and game_started
 	var visited_count := 0
-	for room_value in dungeon_rooms.values():
-		if bool(room_value.get("visited", false)):
-			visited_count += 1
-	map_title.text = "MAPA [M] %d/%d" % [visited_count, dungeon_rooms.size()]
+	var revealed_room_ids: Dictionary = {}
+	var revealed_connections: Array[Dictionary] = []
+	var revealed_edge_keys: Dictionary = {}
+	for room_id_value in dungeon_rooms.keys():
+		var room_id := str(room_id_value)
+		var room: Dictionary = dungeon_rooms[room_id]
+		if not bool(room.get("visited", false)):
+			continue
+		visited_count += 1
+		revealed_room_ids[room_id] = true
+		var connections: Dictionary = room.get("connections", {})
+		for target_value in connections.values():
+			var target_room_id := str(target_value)
+			if not dungeon_rooms.has(target_room_id):
+				continue
+			revealed_room_ids[target_room_id] = true
+			var first_room_id := room_id if int(room_id) < int(target_room_id) else target_room_id
+			var second_room_id := target_room_id if first_room_id == room_id else room_id
+			var edge_key := "%s:%s" % [first_room_id, second_room_id]
+			if revealed_edge_keys.has(edge_key):
+				continue
+			revealed_edge_keys[edge_key] = true
+			revealed_connections.append({"from": room_id, "to": target_room_id})
+	map_title.text = "MAPA [M] %d/%d" % [visited_count, DUNGEON_ROOM_COUNT]
 	for child in map_canvas.get_children():
 		child.queue_free()
-	if dungeon_rooms.is_empty():
+	if revealed_room_ids.is_empty():
 		return
 
-	var min_x := 0
-	var min_y := 0
-	var max_x := 0
-	var max_y := 0
-	var is_first := true
-	for bounds_room_value in dungeon_rooms.values():
-		var bounds_room: Dictionary = bounds_room_value
-		var bounds_saved_position: Array = bounds_room.get("map_position", [0, 0])
-		var bounds_grid_position := Vector2i(int(bounds_saved_position[0]), int(bounds_saved_position[1]))
-		if is_first:
-			min_x = bounds_grid_position.x
-			max_x = bounds_grid_position.x
-			min_y = bounds_grid_position.y
-			max_y = bounds_grid_position.y
-			is_first = false
-		else:
-			min_x = mini(min_x, bounds_grid_position.x)
-			max_x = maxi(max_x, bounds_grid_position.x)
-			min_y = mini(min_y, bounds_grid_position.y)
-			max_y = maxi(max_y, bounds_grid_position.y)
-	var grid_center := Vector2((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
-	var grid_width := maxf(1.0, float(max_x - min_x))
-	var grid_height := maxf(1.0, float(max_y - min_y))
+	var grid_center := Vector2((DUNGEON_GRID_WIDTH - 1) * 0.5, (DUNGEON_GRID_HEIGHT - 1) * 0.5)
+	var grid_width := float(DUNGEON_GRID_WIDTH - 1)
+	var grid_height := float(DUNGEON_GRID_HEIGHT - 1)
 	var fit_x := maxf(1.0, map_canvas.size.x - 22.0) / grid_width
 	var fit_y := maxf(1.0, map_canvas.size.y - 20.0) / grid_height
 	var map_scale := minf(fit_x, fit_y)
 	var screen_positions: Dictionary = {}
-	for position_room_value in dungeon_rooms.keys():
+	for position_room_value in revealed_room_ids.keys():
 		var position_room_id := str(position_room_value)
 		var position_room: Dictionary = dungeon_rooms[position_room_id]
-		var position_saved: Array = position_room.get("map_position", [0, 0])
-		var position_grid := Vector2(float(position_saved[0]), float(position_saved[1]))
+		var position_grid := Vector2(_room_grid_position(position_room))
 		screen_positions[position_room_id] = map_canvas.size * 0.5 + (position_grid - grid_center) * map_scale
 
-	for corridor_room_value in dungeon_rooms.keys():
-		var corridor_room_id := str(corridor_room_value)
-		var corridor_room: Dictionary = dungeon_rooms[corridor_room_id]
-		var corridor_connections: Dictionary = corridor_room.get("connections", {})
-		for target_value in corridor_connections.values():
-			var corridor_target_id := str(target_value)
-			if not screen_positions.has(corridor_target_id) or int(corridor_room_id) >= int(corridor_target_id):
-				continue
-			var corridor := Line2D.new()
-			corridor.points = PackedVector2Array([screen_positions[corridor_room_id], screen_positions[corridor_target_id]])
-			corridor.width = 2.0 if map_expanded else 1.5
-			corridor.default_color = Color(0.63, 0.70, 0.67, 0.95)
-			map_canvas.add_child(corridor)
+	for edge in revealed_connections:
+		var corridor_start: Vector2 = screen_positions[str(edge["from"])]
+		var corridor_end: Vector2 = screen_positions[str(edge["to"])]
+		var grid_delta := corridor_end - corridor_start
+		if not is_zero_approx(grid_delta.x) and not is_zero_approx(grid_delta.y):
+			continue
+		var corridor := Line2D.new()
+		corridor.points = PackedVector2Array([corridor_start, corridor_end])
+		corridor.width = 2.0 if map_expanded else 1.5
+		corridor.default_color = Color(0.63, 0.70, 0.67, 0.95)
+		map_canvas.add_child(corridor)
 
-	for node_room_value in dungeon_rooms.keys():
+	for node_room_value in revealed_room_ids.keys():
 		var node_room_id := str(node_room_value)
 		var node_room: Dictionary = dungeon_rooms[node_room_id]
-		var node_size := Vector2(clampf(map_scale * 0.92, 6.0, 18.0), clampf(map_scale * 0.68, 6.0, 15.0))
+		var node_size := Vector2(clampf(map_scale * 0.62, 8.0, 24.0), clampf(map_scale * 0.56, 7.0, 20.0))
 		var room_node := Panel.new()
 		room_node.position = screen_positions[node_room_id] - node_size * 0.5
 		room_node.size = node_size
@@ -775,7 +918,7 @@ func _update_map_panel() -> void:
 		if node_room_id == current_room_id:
 			node_style.bg_color = Color(0.95, 0.76, 0.26, 1.0)
 			node_style.border_color = Color(1.0, 0.94, 0.69, 1.0)
-		elif bool(node_room.get("cleared", false)):
+		elif bool(node_room.get("visited", false)) and bool(node_room.get("cleared", false)):
 			node_style.bg_color = Color(0.27, 0.64, 0.48, 1.0)
 			node_style.border_color = Color(0.59, 0.85, 0.67, 1.0)
 		elif bool(node_room.get("visited", false)):
@@ -787,7 +930,7 @@ func _update_map_panel() -> void:
 		node_style.set_border_width_all(1)
 		room_node.add_theme_stylebox_override("panel", node_style)
 		map_canvas.add_child(room_node)
-		if map_expanded and node_size.x >= 11.0:
+		if map_expanded and node_size.x >= 9.0 and (bool(node_room.get("visited", false)) or node_room_id == current_room_id):
 			var node_label := Label.new()
 			node_label.text = "P" if node_room_id == current_room_id else str(int(node_room_id) + 1)
 			node_label.size = node_size
@@ -913,7 +1056,7 @@ func _set_player_starter(pokemon_id: String) -> void:
 	frames = SpriteFrames.new()
 	for animation in ["idle", "walk", "run", "attack"]:
 		frames.add_animation(animation)
-	frames.set_animation_speed(animation, 8.0 if animation == "walk" else 11.0 if animation == "run" else 9.0)
+		frames.set_animation_speed(animation, 8.0 if animation == "walk" else 11.0 if animation == "run" else 9.0)
 		frames.set_animation_loop(animation, animation != "attack")
 	for frame_rect in _starter_frame_regions("idle"):
 		_add_atlas_frame(selected_sprite_texture, frame_rect, "idle")
@@ -927,12 +1070,21 @@ func _set_player_starter(pokemon_id: String) -> void:
 	player_sprite.sprite_frames = frames
 	player_sprite.scale = Vector2.ONE * (0.9 if selected_pokemon_id == "bulbasaur" else 0.76 if selected_pokemon_id == "squirtle" else 0.7)
 	player_sprite.play("idle")
+	facing_left = false
+	_update_player_facing()
 	animation_name = "idle"
 	_update_inventory_hud()
 
 
+func _update_player_facing() -> void:
+	# Pikachu's source faces right; the three added starter sheets face left.
+	var source_faces_left := selected_pokemon_id != "pikachu"
+	player_sprite.flip_h = facing_left != source_faces_left
+
+
 func _start_new_game() -> void:
 	game_started = true
+	game_won = false
 	player_is_dead = false
 	player_health = PLAYER_MAX_HEALTH
 	player_energy = MAX_ENERGY
@@ -943,11 +1095,17 @@ func _start_new_game() -> void:
 	restore_all_collected = 0
 	revives = 0
 	max_revives = 0
-	_create_new_dungeon()
-	current_room_index = 0
+	if has_saved_game:
+		_create_new_dungeon()
 	room_sprite.texture = load(str(ROOMS[current_room_index]["path"]))
 	_set_player_starter(selected_pokemon_id)
 	player.position = PLAYER_START
+	game_over_label.position = Vector2(67, 211)
+	game_over_label.size = Vector2(260, 18)
+	game_over_label.text = "PIKACHU DEBILITADO - R PARA REINTENTAR"
+	game_over_label.add_theme_font_size_override("font_size", 9)
+	game_over_label.z_index = 0
+	game_over_label.visible = false
 	menu_overlay.visible = false
 	map_visible = false
 	_clear_reward_pickups()
@@ -958,6 +1116,7 @@ func _start_new_game() -> void:
 	_update_inventory_hud()
 	_update_map_panel()
 	_save_dungeon_state()
+	_show_reward_message("EXPLORA LA MAZMORRA Y DERROTA A SUS ENEMIGOS")
 	has_saved_game = true
 	saved_pokemon_id = selected_pokemon_id
 	menu_continue_button.disabled = false
@@ -967,12 +1126,16 @@ func _continue_game() -> void:
 	if not has_saved_game:
 		return
 	game_started = true
+	player_is_dead = false
 	_set_player_starter(saved_pokemon_id)
 	selected_pokemon_id = saved_pokemon_id
 	_update_starter_selection()
+	room_sprite.texture = load(str(ROOMS[current_room_index]["path"]))
 	player.position = PLAYER_START
 	menu_overlay.visible = false
 	map_visible = false
+	game_over_label.text = "¡MAZMORRA COMPLETADA!"
+	game_over_label.visible = game_won
 	_update_map_panel()
 	_update_health_bars()
 	_update_inventory_hud()
@@ -1279,11 +1442,12 @@ func _spawn_geodude() -> void:
 		_update_health_bars()
 		return
 	var enemy_count := _enemy_count_for_level()
+	var enemy_level := player_level + 2 if current_room_id == exit_room_id else player_level
 	var spawn_positions: Array[Vector2] = []
 	for enemy_index in range(enemy_count):
 		var candidate := _find_geodude_spawn(spawn_positions, enemy_index)
 		spawn_positions.append(candidate)
-		_create_geodude(candidate, enemy_index, player_level)
+		_create_geodude(candidate, enemy_index, enemy_level)
 	_update_health_bars()
 
 
@@ -1405,6 +1569,26 @@ func _mark_current_room_cleared() -> void:
 	dungeon_rooms[current_room_id] = current_room
 	_save_dungeon_state()
 	_update_map_panel()
+
+
+func _complete_dungeon() -> void:
+	if game_won:
+		return
+	game_won = true
+	player.velocity = Vector2.ZERO
+	game_over_label.position = Vector2(24, 99)
+	game_over_label.size = Vector2(296, 40)
+	game_over_label.text = "¡SALIDA ENCONTRADA!\nMAZMORRA COMPLETADA"
+	game_over_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	game_over_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	game_over_label.add_theme_font_size_override("font_size", 12)
+	game_over_label.add_theme_color_override("font_shadow_color", Color(0.02, 0.03, 0.04, 1.0))
+	game_over_label.add_theme_constant_override("shadow_offset_x", 1)
+	game_over_label.add_theme_constant_override("shadow_offset_y", 1)
+	game_over_label.z_index = 40
+	game_over_label.visible = true
+	_update_map_panel()
+	_save_dungeon_state()
 
 
 func _raise_active_geodudes(levels_gained: int) -> void:
@@ -1682,7 +1866,7 @@ func _try_bulbasaur_bomb() -> void:
 	explosion.z_index = 6
 	world_root.add_child(explosion)
 	explosion.play("effect")
-	_damage_enemies_in_radius(player.position, 39.0, _player_attack_damage() * 4.0)
+	_damage_enemies_in_radius(player.position, BULBASAUR_BOMB_RADIUS, _player_attack_damage() * 4.0)
 	var bomb_tween := create_tween()
 	bomb_tween.tween_property(explosion, "scale", Vector2(0.48, 0.48), 0.24)
 	bomb_tween.parallel().tween_property(explosion, "modulate:a", 0.0, 0.34)
@@ -1942,7 +2126,19 @@ func _restart_game() -> void:
 func _change_room(exit_direction: String) -> void:
 	if room_transitioning:
 		return
-	_ensure_room_connections(current_room_id)
+	if not geodudes.is_empty():
+		if reward_message_timer <= 0.0:
+			_show_reward_message("DERROTA A TODOS LOS ENEMIGOS PARA ABRIR LAS SALIDAS")
+		match exit_direction:
+			"west": player.position.x = 38.0
+			"east": player.position.x = VIEW_SIZE.x - 38.0
+			"north": player.position.y = 38.0
+			"south": player.position.y = VIEW_SIZE.y - 38.0
+		player.velocity = Vector2.ZERO
+		return
+	if not _is_dungeon_graph_valid():
+		push_error("Se canceló el cambio de sala porque el mapa guardado no es válido")
+		return
 	var current_room: Dictionary = dungeon_rooms[current_room_id]
 	var current_connections: Dictionary = current_room.get("connections", {})
 	if not current_connections.has(exit_direction):
@@ -1950,8 +2146,14 @@ func _change_room(exit_direction: String) -> void:
 		return
 	var entry_direction := _opposite_direction(exit_direction)
 	var next_room_id := str(current_connections[exit_direction])
-	current_room["cleared"] = true
-	dungeon_rooms[current_room_id] = current_room
+	var destination_room: Dictionary = dungeon_rooms.get(next_room_id, {})
+	var destination_connections: Dictionary = destination_room.get("connections", {})
+	var source_position := _room_grid_position(current_room)
+	var destination_position := _room_grid_position(destination_room)
+	if destination_position != source_position + _map_direction_step(exit_direction) or str(destination_connections.get(entry_direction, "")) != current_room_id:
+		push_error("Las puertas de %s y %s no coinciden" % [current_room_id, next_room_id])
+		return
+	var leaving_exit_room := current_room_id == exit_room_id
 	_save_dungeon_state()
 	_update_map_panel()
 	room_transitioning = true
@@ -1967,16 +2169,15 @@ func _change_room(exit_direction: String) -> void:
 	var zoom_in := create_tween().set_parallel(true)
 	zoom_in.tween_property(world_root, "scale", zoom_scale, ROOM_TRANSITION_SECONDS).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
 	zoom_in.tween_property(world_root, "position", zoom_position, ROOM_TRANSITION_SECONDS).set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
-	zoom_in.finished.connect(_finish_room_transition.bind(entry_direction, next_room_id), CONNECT_ONE_SHOT)
+	zoom_in.finished.connect(_finish_room_transition.bind(entry_direction, next_room_id, leaving_exit_room), CONNECT_ONE_SHOT)
 
 
-func _finish_room_transition(entry_direction: String, next_room_id: String) -> void:
+func _finish_room_transition(entry_direction: String, next_room_id: String, completed_dungeon: bool) -> void:
 	current_room_id = next_room_id
 	var destination_room: Dictionary = dungeon_rooms[current_room_id]
 	destination_room["visited"] = true
 	dungeon_rooms[current_room_id] = destination_room
 	current_room_index = clampi(int(destination_room.get("template", 0)), 0, ROOMS.size() - 1)
-	_ensure_room_connections(current_room_id)
 	_clear_reward_pickups()
 	room_sprite.texture = load(str(ROOMS[current_room_index]["path"]))
 	player.position = _entry_position(entry_direction)
@@ -1989,6 +2190,8 @@ func _finish_room_transition(entry_direction: String, next_room_id: String) -> v
 	_update_inventory_hud()
 	_update_map_panel()
 	_save_dungeon_state()
+	if completed_dungeon:
+		_complete_dungeon()
 	var zoom_scale := Vector2.ONE * ROOM_TRANSITION_ZOOM
 	world_root.scale = zoom_scale
 	world_root.position = VIEW_SIZE / 2.0 - player.position * ROOM_TRANSITION_ZOOM
@@ -2036,10 +2239,27 @@ func _entry_position(direction: String) -> Vector2:
 	return PLAYER_START
 
 
+func _debug_level_up() -> void:
+	player_level += 1
+	experience_to_next_level *= 2
+	_raise_active_geodudes(1)
+	if level_up_sound_player:
+		level_up_sound_player.play()
+	var message := "PRUEBA: NIVEL %d" % player_level
+	if player_level == 5:
+		message += " · ESPECIAL DESBLOQUEADO"
+	_show_reward_message(message)
+	_update_inventory_hud()
+	_save_dungeon_state()
+
+
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_ESCAPE:
 			get_tree().quit()
+		if event.is_action_pressed("debug_level_up") and game_started and not player_is_dead and not room_transitioning:
+			_debug_level_up()
+			get_viewport().set_input_as_handled()
 		if event.is_action_pressed("show_map") and game_started and not room_transitioning:
 			map_visible = not map_visible
 			map_expanded = map_visible
@@ -2047,6 +2267,10 @@ func _unhandled_input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 		if event.is_action_pressed("restart") and player_is_dead and _revive_count() == 0:
 			_restart_game()
+		get_viewport().set_input_as_handled()
+	if event.is_action_pressed("restart") and game_won:
+		_start_new_game()
+		get_viewport().set_input_as_handled()
 
 
 func _enter_tree() -> void:
@@ -2060,6 +2284,7 @@ func _enter_tree() -> void:
 	_add_key_action("dash", KEY_X)
 	_add_key_action("restart", KEY_R)
 	_add_key_action("show_map", KEY_M)
+	_add_key_action("debug_level_up", KEY_N)
 
 
 func _add_key_action(action: String, first_key: Key, second_key: Key = KEY_NONE) -> void:
